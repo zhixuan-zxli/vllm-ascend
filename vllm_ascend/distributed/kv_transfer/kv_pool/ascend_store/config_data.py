@@ -11,6 +11,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.kv_cache_interface import MambaSpec
 
 _GROUPED_BLOCK_HASH_DOMAIN = b"vllm-ascend-grouped-block-hash-v1\0"
 _GROUPED_BLOCK_HASH_LENGTH_PREFIX_BYTES = 4
@@ -116,6 +117,21 @@ class LayerPoolKey(PoolKey):
             f"@layer_id:{self.layer_id}"
             f"@{self.chunk_hash}"
         )
+
+
+def is_mome_spec(spec: object) -> bool:
+    """Whether a KV cache spec is a MoME conv-state spec.
+
+    MoME models define MomeSpec as a MambaSpec subclass with
+    mamba_type="mome". Detected by duck-typing so the connector does not
+    depend on the model's spec class.
+    """
+    if not isinstance(spec, MambaSpec):
+        return False
+    if type(spec).__name__ == "MomeSpec":
+        return True
+    mamba_type = getattr(spec, "mamba_type", None)
+    return str(mamba_type) == "mome"
 
 
 def infer_cache_family_from_ratio(compress_ratio: int | None) -> str:

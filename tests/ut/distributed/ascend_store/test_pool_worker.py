@@ -16,6 +16,7 @@
 #
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
@@ -699,6 +700,137 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         result = worker.get_and_clear_finished_requests({"r1"}, meta)
         self.assertNotIn("r1", result)
         self.assertIn("r1", worker.finished_store_req)
+
+
+class _FakeFullAttentionSpec:
+    def __init__(self, block_size=128):
+        self.block_size = block_size
+
+
+class _FakeSlidingWindowSpec:
+    def __init__(self, block_size=128, sliding_window=512):
+        self.block_size = block_size
+        self.sliding_window = sliding_window
+
+
+class _FakeMambaSpec:
+    mamba_cache_mode = "none"
+
+    def __init__(self, block_size=128):
+        self.block_size = block_size
+
+
+class MomeSpec(_FakeMambaSpec):
+    mamba_type = "mome"
+
+
+class _FakeUniformTypeKVCacheSpecs:
+    def __init__(self, specs):
+        self.kv_cache_specs = specs
+
+
+class TestKVPoolWorkerMomeGroups(unittest.TestCase):
+    """Hybrid DSA + SWA-MLA + MoME group handling in KVPoolWorker init."""
+
+    def setUp(self):
+        self._patches = {}
+
+    def tearDown(self):
+        for p in self._patches.values():
+            p.stop()
+
+    def _start_patches(self, tp_rank=3, tp_size=8):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+        patches = {
+            "tp_rank": patch(f"{module}.pool_worker.get_tensor_model_parallel_rank", return_value=tp_rank),
+            "tp_size": patch(f"{module}.pool_worker.get_tensor_model_parallel_world_size", return_value=tp_size),
+            "pcp_group": patch(f"{module}.pool_worker.get_pcp_group"),
+            "dcp_ws": patch(f"{module}.pool_worker.get_decode_context_model_parallel_world_size", return_value=1),
+            "dcp_rank": patch(f"{module}.pool_worker.get_decode_context_model_parallel_rank", return_value=0),
+            "importlib": patch(f"{module}.pool_worker.importlib"),
+            "full_attn": patch(f"{module}.pool_worker.FullAttentionSpec", _FakeFullAttentionSpec),
+            "mamba": patch(f"{module}.pool_worker.MambaSpec", _FakeMambaSpec),
+            "uniform": patch(f"{module}.pool_worker.UniformTypeKVCacheSpecs", _FakeUniformTypeKVCacheSpecs),
+            "config_data_mamba": patch(f"{module}.config_data.MambaSpec", _FakeMambaSpec),
+        }
+        mocks = {}
+        for name, p in patches.items():
+            mocks[name] = p.start()
+        pcp_group = MagicMock()
+        pcp_group.world_size = 1
+        pcp_group.rank_in_group = 0
+        mocks["pcp_group"].return_value = pcp_group
+        mocks["importlib"].import_module.return_value = MagicMock()
+        self._patches = patches
+        return mocks
+
+    def _make_vllm_config(self, enable_prefix_caching=True):
+        config = MagicMock()
+        config.model_config.model = "org/hybrid-mome"
+        config.model_config.use_mla = False
+        config.model_config.hf_text_config = MagicMock(spec=[])
+        config.model_config.get_num_layers.return_value = 4
+        config.model_config.get_total_num_kv_heads.return_value = 1
+        config.parallel_config.data_parallel_rank = 0
+        config.parallel_config.rank = 0
+        config.parallel_config.pipeline_parallel_size = 1
+        config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        config.kv_transfer_config.kv_role = "kv_producer"
+        config.kv_transfer_config.kv_connector_extra_config = {"backend": "mooncake"}
+        config.cache_config.block_size = 128
+        config.cache_config.enable_prefix_caching = enable_prefix_caching
+        config.kv_events_config = None
+        return config
+
+    @staticmethod
+    def _make_kv_cache_config(wrap_mome=True):
+        groups = [
+            SimpleNamespace(kv_cache_spec=_FakeFullAttentionSpec(block_size=128), layer_names=["dsa.0"]),
+            SimpleNamespace(kv_cache_spec=_FakeSlidingWindowSpec(block_size=128), layer_names=["swa.0"]),
+        ]
+        mome_spec = MomeSpec(block_size=128)
+        if wrap_mome:
+            mome_group_spec = _FakeUniformTypeKVCacheSpecs({"mome.0": mome_spec})
+        else:
+            mome_group_spec = mome_spec
+        groups.append(SimpleNamespace(kv_cache_spec=mome_group_spec, layer_names=["mome.0"]))
+        return SimpleNamespace(kv_cache_groups=groups, num_blocks=16)
+
+    def _make_worker(self, enable_prefix_caching=True, wrap_mome=True):
+        self._start_patches()
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        return KVPoolWorker(
+            self._make_vllm_config(enable_prefix_caching),
+            use_layerwize=False,
+            kv_cache_config=self._make_kv_cache_config(wrap_mome),
+        )
+
+    def test_mome_group_treated_as_align_state_group(self):
+        worker = self._make_worker()
+        self.assertTrue(worker.use_hybrid)
+        self.assertEqual(worker.group_uses_align_state, [False, False, True])
+
+    def test_mome_group_detected_without_uniform_wrapper(self):
+        worker = self._make_worker(wrap_mome=False)
+        self.assertEqual(worker.group_uses_align_state, [False, False, True])
+
+    def test_mamba_detected_through_uniform_wrapper(self):
+        worker = self._make_worker(wrap_mome=True)
+        self.assertTrue(worker.use_mamba)
+
+    def test_mome_key_metadata_uses_tp_rank(self):
+        worker = self._make_worker()
+        # DSA/SWA groups: num_kv_head=1 < tp_size=8 => sharded rank 3//8 == 0
+        self.assertEqual(worker.metadata[0].head_or_tp_rank, 0)
+        self.assertEqual(worker.metadata[1].head_or_tp_rank, 0)
+        # MoME state group: per-tp-rank duplicate keys
+        self.assertEqual(worker.metadata[2].head_or_tp_rank, 3)
+        self.assertEqual(worker.metadata[2].kv_cache_group_id, 2)
+
+    def test_mome_without_prefix_caching_raises(self):
+        with self.assertRaises(NotImplementedError):
+            self._make_worker(enable_prefix_caching=False)
 
 
 if __name__ == "__main__":

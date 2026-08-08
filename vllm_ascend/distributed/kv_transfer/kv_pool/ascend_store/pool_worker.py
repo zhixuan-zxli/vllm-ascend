@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import
     get_block_hashes,
     get_cache_family_granularity,
     infer_group_cache_families,
+    is_mome_spec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -122,6 +123,7 @@ class KVPoolWorker:
         self.lcm_block_size = math.lcm(*self.grouped_block_size)
         self.num_kv_cache_groups = len(self.grouped_block_size)
         self.kv_cache_group_families = self._infer_group_families()
+        self._check_mome_prefix_caching(vllm_config)
         self.group_uses_align_state = self._infer_group_uses_align_state()
         self.cache_transfer_granularity = self._infer_cache_transfer_granularity()
         if self.use_layerwise and self.num_kv_cache_groups > 1:
@@ -254,10 +256,32 @@ class KVPoolWorker:
                 specs = [kv_cache_spec]
             group_uses_align_state.append(
                 any(
-                    isinstance(spec, MambaSpec) and getattr(spec, "mamba_cache_mode", None) == "align" for spec in specs
+                    isinstance(spec, MambaSpec)
+                    and (getattr(spec, "mamba_cache_mode", None) == "align" or is_mome_spec(spec))
+                    for spec in specs
                 )
             )
         return group_uses_align_state
+
+    def _check_mome_prefix_caching(self, vllm_config: VllmConfig) -> None:
+        if self.kv_cache_config is None:
+            return
+        if vllm_config.cache_config.enable_prefix_caching:
+            return
+        for group in self.kv_cache_config.kv_cache_groups:
+            kv_cache_spec = group.kv_cache_spec
+            if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+                specs = list(kv_cache_spec.kv_cache_specs.values())
+            else:
+                specs = [kv_cache_spec]
+            if any(is_mome_spec(spec) for spec in specs):
+                raise NotImplementedError(
+                    "AscendStore pooling for MoME hybrid models requires "
+                    "enable_prefix_caching=True. Without prefix caching, MoME "
+                    "layers keep a single state block per request with no "
+                    "per-block checkpoints, so external pool hits cannot "
+                    "restore the conv state."
+                )
 
     def _get_group_block_size(self, group_id: int) -> int:
         if group_id >= len(self.grouped_block_size):
@@ -295,7 +319,15 @@ class KVPoolWorker:
     def _uses_mamba_kv_cache(use_hybrid: bool, kv_cache_config: KVCacheConfig | None):
         if not use_hybrid or kv_cache_config is None:
             return False
-        return any([isinstance(g.kv_cache_spec, MambaSpec) for g in kv_cache_config.kv_cache_groups])
+        for group in kv_cache_config.kv_cache_groups:
+            kv_cache_spec = group.kv_cache_spec
+            if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+                specs = list(kv_cache_spec.kv_cache_specs.values())
+            else:
+                specs = [kv_cache_spec]
+            if any(isinstance(spec, MambaSpec) for spec in specs):
+                return True
+        return False
 
     @staticmethod
     def _as_cache_tuple(cache_or_caches) -> tuple[torch.Tensor, ...]:

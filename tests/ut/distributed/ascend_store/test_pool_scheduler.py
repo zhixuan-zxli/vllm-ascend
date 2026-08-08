@@ -16,6 +16,7 @@
 #
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
@@ -372,6 +373,114 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
         _meta = scheduler.build_connector_meta(sched_output)
         self.assertNotIn("r1", scheduler._request_trackers)
+
+
+class _FakeFullAttentionSpec:
+    def __init__(self, block_size=128):
+        self.block_size = block_size
+
+
+class _FakeSlidingWindowSpec:
+    def __init__(self, block_size=128, sliding_window=512):
+        self.block_size = block_size
+        self.sliding_window = sliding_window
+
+
+class _FakeMambaSpec:
+    mamba_cache_mode = "none"
+
+    def __init__(self, block_size=128):
+        self.block_size = block_size
+
+
+class MomeSpec(_FakeMambaSpec):
+    mamba_type = "mome"
+
+
+class _FakeUniformTypeKVCacheSpecs:
+    def __init__(self, specs):
+        self.kv_cache_specs = specs
+
+
+class TestKVPoolSchedulerMomeGroups(unittest.TestCase):
+    """Hybrid DSA + SWA-MLA + MoME group handling in KVPoolScheduler init."""
+
+    def setUp(self):
+        self._patches = {}
+
+    def tearDown(self):
+        for p in self._patches.values():
+            p.stop()
+
+    def _start_patches(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+        patches = {
+            "lookup_client": patch(f"{module}.pool_scheduler.LookupKeyClient"),
+            "full_attn": patch(f"{module}.pool_scheduler.FullAttentionSpec", _FakeFullAttentionSpec),
+            "sliding_window": patch(f"{module}.pool_scheduler.SlidingWindowSpec", _FakeSlidingWindowSpec),
+            "mamba": patch(f"{module}.pool_scheduler.MambaSpec", _FakeMambaSpec),
+            "uniform": patch(f"{module}.pool_scheduler.UniformTypeKVCacheSpecs", _FakeUniformTypeKVCacheSpecs),
+            "config_data_mamba": patch(f"{module}.config_data.MambaSpec", _FakeMambaSpec),
+        }
+        mocks = {}
+        for name, p in patches.items():
+            mocks[name] = p.start()
+        self._patches = patches
+        return mocks
+
+    def _make_config(self, enable_prefix_caching=True):
+        config = MagicMock()
+        config.model_config.hf_text_config = MagicMock(spec=[])
+        config.kv_transfer_config.kv_role = "kv_producer"
+        config.kv_transfer_config.kv_connector_extra_config = {}
+        config.kv_transfer_config.get_from_extra_config.return_value = True
+        config.parallel_config.data_parallel_rank = 0
+        config.parallel_config.prefill_context_parallel_size = 1
+        config.parallel_config.decode_context_parallel_size = 1
+        config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        config.cache_config.block_size = 128
+        config.cache_config.enable_prefix_caching = enable_prefix_caching
+        return config
+
+    @staticmethod
+    def _make_kv_cache_config(mome_spec=None):
+        if mome_spec is None:
+            mome_spec = MomeSpec(block_size=128)
+        groups = [
+            SimpleNamespace(kv_cache_spec=_FakeFullAttentionSpec(block_size=128), layer_names=["dsa.0"]),
+            SimpleNamespace(
+                kv_cache_spec=_FakeSlidingWindowSpec(block_size=128, sliding_window=512), layer_names=["swa.0"]
+            ),
+            SimpleNamespace(
+                kv_cache_spec=_FakeUniformTypeKVCacheSpecs({"mome.0": mome_spec}), layer_names=["mome.0"]
+            ),
+        ]
+        return SimpleNamespace(kv_cache_groups=groups, num_blocks=16)
+
+    def _make_scheduler(self, enable_prefix_caching=True, mome_spec=None):
+        self._start_patches()
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+
+        return KVPoolScheduler(
+            self._make_config(enable_prefix_caching),
+            use_layerwise=False,
+            kv_cache_config=self._make_kv_cache_config(mome_spec),
+        )
+
+    def test_mome_group_apc_on_initializes(self):
+        scheduler = self._make_scheduler()
+        self.assertTrue(scheduler.use_hybrid)
+        self.assertEqual(scheduler.mamba_group_ids, [2])
+        self.assertEqual(scheduler.num_swa_blocks, [0, 5, 0])
+        self.assertTrue(scheduler.need_truncate)
+
+    def test_mome_group_apc_off_raises(self):
+        with self.assertRaises(NotImplementedError):
+            self._make_scheduler(enable_prefix_caching=False)
+
+    def test_plain_mamba_non_align_still_raises(self):
+        with self.assertRaises(NotImplementedError):
+            self._make_scheduler(mome_spec=_FakeMambaSpec(block_size=128))
 
 
 class TestLookupKeyClient(unittest.TestCase):

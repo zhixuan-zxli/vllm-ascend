@@ -17,7 +17,7 @@
 
 import hashlib
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import (
@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import
     ReqMeta,
     RequestTracker,
     get_block_hashes,
+    is_mome_spec,
 )
 
 _GROUPED_BLOCK_HASH_DOMAIN = b"vllm-ascend-grouped-block-hash-v1\0"
@@ -412,6 +413,76 @@ class TestLayerMultiBlockReqMeta(unittest.TestCase):
         self.assertEqual(meta.layer_id, 2)
         self.assertTrue(meta.is_last_chunk)
         self.assertIsNone(meta.current_event)
+
+
+class _FakeMambaSpec:
+    mamba_cache_mode = "none"
+
+    def __init__(self, block_size=128):
+        self.block_size = block_size
+
+
+class MomeSpec(_FakeMambaSpec):
+    mamba_type = "mome"
+
+
+class _AliasedMomeSpec(_FakeMambaSpec):
+    mamba_type = "mome"
+
+
+class TestIsMomeSpec(unittest.TestCase):
+    def test_mome_spec_by_class_name(self):
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data.MambaSpec",
+            _FakeMambaSpec,
+        ):
+            self.assertTrue(is_mome_spec(MomeSpec()))
+
+    def test_mome_spec_by_mamba_type_fallback(self):
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data.MambaSpec",
+            _FakeMambaSpec,
+        ):
+            self.assertTrue(is_mome_spec(_AliasedMomeSpec()))
+
+    def test_plain_mamba_spec_is_not_mome(self):
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data.MambaSpec",
+            _FakeMambaSpec,
+        ):
+            self.assertFalse(is_mome_spec(_FakeMambaSpec()))
+
+    def test_non_mamba_spec_is_not_mome(self):
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data.MambaSpec",
+            _FakeMambaSpec,
+        ):
+            self.assertFalse(is_mome_spec(object()))
+
+
+class TestPaddedPagePrepareValue(unittest.TestCase):
+    """MoME-style padded pages: block_stride (page size) > block_len (real data)."""
+
+    def test_prepare_value_uses_stride_for_addr_and_len_for_size(self):
+        meta = KeyMetadata("llama", 0, 0, 0, 0)
+        db = ChunkedTokenDatabase([meta], block_size=[16], partitions=None)
+        # 3 conv-state tensors per layer, 160 bytes real data padded to 192-byte pages
+        db.set_group_buffers({0: [1000, 2000, 3000]}, {0: [160, 160, 160]}, {0: [192, 192, 192]})
+        addr, size, block_id = db.prepare_value(0, 16, [5, 6, 7])
+        self.assertEqual(block_id, 5)
+        self.assertEqual(addr[0], 1000 + 5 * 192)
+        self.assertEqual(addr[1], 2000 + 5 * 192)
+        self.assertEqual(addr[2], 3000 + 5 * 192)
+        # full chunk transfers only the real data, padding excluded
+        self.assertEqual(size, [160, 160, 160])
+
+    def test_prepare_value_without_stride_falls_back_to_len(self):
+        meta = KeyMetadata("llama", 0, 0, 0, 0)
+        db = ChunkedTokenDatabase([meta], block_size=[16], partitions=None)
+        db.set_group_buffers({0: [1000]}, {0: [160]})
+        addr, size, block_id = db.prepare_value(0, 16, [5])
+        self.assertEqual(addr[0], 1000 + 5 * 160)
+        self.assertEqual(size[0], 160)
 
 
 if __name__ == "__main__":

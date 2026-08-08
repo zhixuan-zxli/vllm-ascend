@@ -132,6 +132,12 @@ class GroupTransferInfo:
     is_state_group: bool
 
 
+def is_state_group_spec(group_spec: dict[str, Any]) -> bool:
+    """Whether a serialized KV cache group spec is a recurrent-state spec
+    (MambaSpec or a subclass such as MomeSpec)."""
+    return bool(group_spec.get("is_state_spec", group_spec.get("kv_cache_spec_type") == "MambaSpec"))
+
+
 @dataclass
 class SizedDict(OrderedDict):
     def __init__(self, max_size=16000, *args, **kwargs):
@@ -688,7 +694,7 @@ class KVCacheRecvingThread(threading.Thread):
                 continue
             tp_num_need_pulls = group_pull.num_group_pulls
             inner_offset = group_pull.remote_tp_offset
-            is_mamba_group = group_spec["kv_cache_spec_type"] == "MambaSpec"
+            is_mamba_group = is_state_group_spec(group_spec)
             local_group_block_ids = local_block_ids[group_idx]
             remote_group_block_ids = remote_block_ids[group_idx]
             if not local_group_block_ids:
@@ -937,31 +943,44 @@ class KVCacheRecvingThread(threading.Thread):
         assert remote_tp_size >= self.tp_size, "Mamba prefill TP size must be >= decode TP size."
         assert remote_tp_size % self.tp_size == 0, "Mamba prefill TP size must be divisible by decode TP size."
 
+        tp_ratio = tp_num_need_pulls
+
+        if tp_ratio == 1:
+            # No TP sharding: copy every per-layer cache block as-is. Covers
+            # both Mamba (conv + ssm) and MoME (Q/K/O conv) layouts. Block
+            # strides may exceed block lengths when pages are padded.
+            # Caches that are contiguous within the page (e.g. MoME Q/K/O
+            # conv caches) are merged so the page is transferred once.
+            segments: list[tuple[int, int, int]] = []
+            for local_addr, remote_addr, local_len, local_stride, remote_stride in zip(
+                src_layer_base_addr, dst_layer_base_addr, block_len, block_stride, remote_block_stride
+            ):
+                src = local_addr + local_block_id * local_stride
+                dst = remote_addr + remote_block_id * remote_stride
+                if segments:
+                    prev_src, prev_dst, prev_len = segments[-1]
+                    if prev_src + prev_len == src and prev_dst + prev_len == dst:
+                        segments[-1] = (prev_src, prev_dst, prev_len + local_len)
+                        continue
+                segments.append((src, dst, local_len))
+            for src, dst, length in segments:
+                src_list.append(src)
+                dst_list.append(dst)
+                length_list.append(length)
+            return
+
+        assert group_spec["kv_cache_spec_type"] == "MambaSpec", (
+            f"TP-sharded state transfer is only supported for MambaSpec, "
+            f"got {group_spec['kv_cache_spec_type']}."
+        )
+
         remote_conv_addr, remote_ssm_addr = dst_layer_base_addr[:2]
         local_conv_addr, local_ssm_addr = src_layer_base_addr[:2]
-        local_conv_len, local_ssm_len = block_len[:2]
+        local_ssm_len = block_len[1]
         local_conv_stride, local_ssm_stride = block_stride[:2]
         remote_conv_stride, remote_ssm_stride = remote_block_stride[:2]
 
-        tp_ratio = tp_num_need_pulls
-        remote_conv_len = local_conv_len // tp_ratio
         remote_ssm_len = local_ssm_len // tp_ratio
-
-        if tp_ratio == 1:
-            src_list.extend(
-                [
-                    local_conv_addr + local_block_id * local_conv_stride,
-                    local_ssm_addr + local_block_id * local_ssm_stride,
-                ]
-            )
-            dst_list.extend(
-                [
-                    remote_conv_addr + remote_block_id * remote_conv_stride,
-                    remote_ssm_addr + remote_block_id * remote_ssm_stride,
-                ]
-            )
-            length_list.extend([remote_conv_len, remote_ssm_len])
-            return
 
         conv_shape = group_spec["shapes"][0]
         conv_dtype_size = group_spec["dtype_sizes"][0]
@@ -1851,6 +1870,10 @@ class MooncakeConnectorWorker:
             "layer_names": list(group_spec.layer_names),
             "kv_cache_spec_type": type(kv_cache_spec).__name__,
             "kv_cache_spec": to_msgpackable(spec),
+            # MambaSpec subclasses (e.g. MomeSpec) share the state-group
+            # transfer semantics; record it explicitly so receivers do not
+            # rely on the concrete type name.
+            "is_state_spec": isinstance(kv_cache_spec, MambaSpec),
         }
         if isinstance(kv_cache_spec, MambaSpec):
             serialized["shapes"] = [list(shape) for shape in kv_cache_spec.shapes]
@@ -1889,7 +1912,7 @@ class MooncakeConnectorWorker:
         return kv_group2layeridx
 
     def _has_mamba_group(self) -> bool:
-        return any(group_spec["kv_cache_spec_type"] == "MambaSpec" for group_spec, _ in self.kv_group2layeridx.values())
+        return any(is_state_group_spec(group_spec) for group_spec, _ in self.kv_group2layeridx.values())
 
     @staticmethod
     def _as_kv_cache_tuple(kv_cache_tuple: Any) -> list[torch.Tensor]:
@@ -2306,7 +2329,7 @@ class MooncakeConnectorWorker:
             (
                 group_idx
                 for group_idx, (group_spec, _) in kv_group_items
-                if group_spec["kv_cache_spec_type"] != "MambaSpec"
+                if not is_state_group_spec(group_spec)
             ),
             0,
         )
@@ -2371,7 +2394,7 @@ class MooncakeConnectorWorker:
             group_local_block_ids: list[list[int]] = []
             is_final_shard = remote_kv_id == len(remote_handshake_port_list) - 1
             for group_idx, (group_spec, _) in kv_group_items:
-                if group_spec["kv_cache_spec_type"] == "MambaSpec":
+                if is_state_group_spec(group_spec):
                     # Mamba state is not context-block sharded like attention
                     # KV. Transfer the final state from the final PCP/DCP shard.
                     group_remote_block_ids.append(list(meta.remote_block_ids[group_idx]) if is_final_shard else [])
@@ -2487,7 +2510,24 @@ class MooncakeConnectorWorker:
             if not layer_indices:
                 continue
 
-            if group_spec["kv_cache_spec_type"] == "MambaSpec":
+            if is_state_group_spec(group_spec):
+                if group_spec["kv_cache_spec_type"] == "MomeSpec":
+                    # MoME conv caches are not TP-sharded on either side:
+                    # every rank holds the full state, so a single pull from
+                    # one remote rank per PP stage assembles the whole group.
+                    for pp_rank in range(self._prefill_pp_size):
+                        remote_rank = pp_rank * prefill_tp_size + self.tp_rank % prefill_tp_size
+                        add_group_pull(
+                            remote_rank,
+                            GroupPull(
+                                group_id=group_id,
+                                remote_tp_offset=0,
+                                num_group_pulls=1,
+                                prefill_pp_rank=pp_rank,
+                                is_group_transfer_end=True,
+                            ),
+                        )
+                    continue
                 assert prefill_tp_size % self.tp_size == 0, (
                     f"Hybrid Mamba prefill tp size({prefill_tp_size}) must be divisible by "
                     f"decode tp size({self.tp_size})."

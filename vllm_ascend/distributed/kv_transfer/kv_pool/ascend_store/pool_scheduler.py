@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import
     RequestTracker,
     get_cache_family_granularity,
     infer_group_cache_families,
+    is_mome_spec,
     normalize_block_ids_by_group,
 )
 
@@ -65,7 +66,18 @@ class KVPoolScheduler:
                 kv_cache_spec = kv_cache_group.kv_cache_spec
                 if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                     kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
-                if isinstance(kv_cache_spec, MambaSpec) and getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
+                if not isinstance(kv_cache_spec, MambaSpec):
+                    continue
+                if is_mome_spec(kv_cache_spec):
+                    if not vllm_config.cache_config.enable_prefix_caching:
+                        raise NotImplementedError(
+                            "AscendStore pooling for MoME hybrid models requires "
+                            "enable_prefix_caching=True. Without prefix caching, MoME "
+                            "layers keep a single state block per request with no "
+                            "per-block checkpoints, so external pool hits cannot "
+                            "restore the conv state."
+                        )
+                elif getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
                     raise NotImplementedError(
                         "AscendStore hybrid linear-attention support currently requires mamba_cache_mode='align'."
                     )
